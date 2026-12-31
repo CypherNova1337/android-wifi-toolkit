@@ -48,6 +48,9 @@ class WpsRegistrarModule : PentestModule {
     override val category = ModuleCategory.EXPLOIT
     override val requiresTarget = true
 
+    // The description location comes out of SSDP. Guessing at ports does not work.
+    override val prerequisites = listOf("t0.net.services")
+
     override suspend fun run(
         context: ModuleContext,
         emit: suspend (Finding) -> Unit,
@@ -60,24 +63,33 @@ class WpsRegistrarModule : PentestModule {
         var recovered = 0
 
         hosts.forEach { host ->
+            val advertised = UpnpLocations.advertisedRegistrar(context.priorFindings, host) != null
             val search = findDescription(context, host)
             if (!search.found) {
-                // Reported rather than skipped. "No description found" with no record of what was
-                // asked for is indistinguishable from the module not having run.
-                emit(
-                    note(
-                        host,
-                        "No UPnP description answered on $host",
-                        host,
-                        "Tried ${search.attempted.size} URL(s) and none returned a device " +
-                            "description: ${search.attempted.joinToString()}. Where service " +
-                            "discovery has already advertised a location for this host it is " +
-                            "tried first, so this means the service is genuinely not answering " +
-                            "rather than that the port was guessed wrongly. Run service discovery " +
-                            "first if it has not been run in this session.",
-                        data = mapOf("attempted" to search.attempted.joinToString()),
-                    ),
-                )
+                // A host that never advertised a registrar is not a WPS target, and saying so
+                // once per address turns a segment sweep into a page of identical notes. Only
+                // the hosts that did advertise one are worth a finding when they then fail.
+                if (advertised) {
+                    emit(
+                        note(
+                            host,
+                            "WPS registrar advertised but its description did not answer — $host",
+                            host,
+                            "Service discovery recorded a WPS External Registrar on this host, " +
+                                "so the description should be there. It was asked for and it did " +
+                                "not arrive. What each attempt actually did: " +
+                                search.attempted.joinToString("; ") { it.describe() } + ". " +
+                                "A refused connection means the daemon is not listening on the " +
+                                "port it advertised; a timeout means it is listening and not " +
+                                "replying; an HTTP status means it replied with something that " +
+                                "was not a device description.",
+                            data = mapOf(
+                                "attempted" to search.attempted.joinToString { it.describe() },
+                                "advertised_registrar" to "true",
+                            ),
+                        ),
+                    )
+                }
                 return@forEach
             }
             probed++
@@ -96,17 +108,25 @@ class WpsRegistrarModule : PentestModule {
                 return@forEach
             }
 
-            val m1 = fetchM1(service)
+            val deviceInfo = fetchM1(service)
+            val m1 = deviceInfo.message
             if (m1 == null) {
                 emit(
                     note(
                         host,
                         "Registrar did not hand over device info on $host",
                         service.controlUrl,
-                        "${service.serviceType} is advertised at ${service.controlUrl}, but " +
-                            "GetDeviceInfo returned no M1 message. The service is present and " +
-                            "either refusing or not answering, which is the correct behaviour.",
-                        data = mapOf("control_url" to service.controlUrl),
+                        "${service.serviceType} is advertised at ${service.controlUrl}, and " +
+                            "GetDeviceInfo did not produce an M1 message: " +
+                            "${deviceInfo.failure ?: "no reason recorded"}. A SOAP fault is the " +
+                            "registrar declining, which is the configuration holding; a refused " +
+                            "connection or a timeout is the daemon not serving the control URL " +
+                            "it advertised, which is a different thing and not a security " +
+                            "control.",
+                        data = mapOf(
+                            "control_url" to service.controlUrl,
+                            "stopped_at" to deviceInfo.failure.orEmpty(),
+                        ).filterValues { it.isNotBlank() },
                     ),
                 )
                 return@forEach
@@ -133,15 +153,25 @@ class WpsRegistrarModule : PentestModule {
         }
     }
 
-    private suspend fun fetchM1(service: UpnpWps.ServiceEndpoint): ByteArray? {
-        val response = LanHttpClient.probe(
+    private suspend fun fetchM1(service: UpnpWps.ServiceEndpoint): SoapResult {
+        val attempt = LanHttpClient.attempt(
             url = service.controlUrl,
             method = "POST",
             body = UpnpWps.getDeviceInfoEnvelope(service.serviceType),
             headers = soapHeaders(service, UpnpWps.ACTION_GET_DEVICE_INFO),
             timeoutMs = REQUEST_TIMEOUT_MS,
-        ) ?: return null
+        )
+        val response = (attempt as? LanHttpClient.Attempt.Answered)?.response
+            ?: return SoapResult(failure = attempt.describe())
+        if (UpnpWps.isSoapFault(response.body)) {
+            return SoapResult(failure = "GetDeviceInfo returned a SOAP fault (HTTP ${response.status})")
+        }
         return UpnpWps.extractDeviceInfo(response.body)
+            ?.let { SoapResult(message = it) }
+            ?: SoapResult(
+                failure = "GetDeviceInfo answered HTTP ${response.status} with " +
+                    "${response.body.length} bytes that carried no M1 message",
+            )
     }
 
     private fun reachableFinding(
@@ -200,16 +230,12 @@ class WpsRegistrarModule : PentestModule {
         service: UpnpWps.ServiceEndpoint,
         emit: suspend (Finding) -> Unit,
     ): Boolean {
-        val response = LanHttpClient.probe(
-            url = service.controlUrl,
-            method = "POST",
-            body = UpnpWps.getApSettingsEnvelope(service.serviceType),
-            headers = soapHeaders(service, UpnpWps.ACTION_GET_AP_SETTINGS),
-            timeoutMs = REQUEST_TIMEOUT_MS,
-        ) ?: return false
-
-        if (UpnpWps.isSoapFault(response.body)) return false
-        val settings = UpnpWps.extractMessage(response.body, "NewAPSettings") ?: return false
+        val settings = soapCall(
+            service,
+            UpnpWps.ACTION_GET_AP_SETTINGS,
+            UpnpWps.getApSettingsEnvelope(service.serviceType),
+            "NewAPSettings",
+        ).message ?: return false
         val attributes = Wsc.parse(settings)
         val key = Wsc
             .first(attributes, Wsc.Attr.NETWORK_KEY)
@@ -228,10 +254,8 @@ class WpsRegistrarModule : PentestModule {
                 title = "WPA passphrase retrieved without authentication from $host",
                 subject = ssid ?: host,
                 detail = "GetAPSettings returned the AP's live wireless configuration to a single " +
-                    "unauthenticated SOAP request — no PIN, no registrar exchange, no attempt " +
-                    "limit. Anyone who can reach this device on the LAN, including a guest on the " +
-                    "guest network if it is not isolated, can read the main network's passphrase. " +
-                    "Network '${ssid ?: "unknown"}', key '$key'. Disable UPnP and WPS immediately.",
+                    "unauthenticated SOAP request — no PIN, no exchange, no attempt limit. " +
+                    "Network '${ssid ?: "unknown"}', key '$key'. Disable UPnP and WPS.",
                 data = mapOf(
                     "ssid" to ssid.orEmpty(),
                     "network_key" to key,
@@ -357,7 +381,7 @@ class WpsRegistrarModule : PentestModule {
         service: UpnpWps.ServiceEndpoint,
         pin: String,
     ): WpsRegistrarExchange.Attempt? {
-        val fresh = fetchM1(service) ?: return null
+        val fresh = fetchM1(service).message ?: return null
         return WpsRegistrarExchange(fresh) { message -> putMessage(service, message) }.attempt(pin)
     }
 
@@ -399,9 +423,7 @@ class WpsRegistrarModule : PentestModule {
             "Network '${result.ssid ?: "unknown"}', key '${result.networkKey ?: "not returned"}'" +
             (result.authType?.let { ", $it" } ?: "") +
             (result.encryptionType?.let { "/$it" } ?: "") +
-            ". Anyone on this LAN can read the wireless passphrase, and a default PIN derived " +
-            "from the MAC address means anyone within radio range can too. Disable WPS on the AP; " +
-            "changing the passphrase alone does not close this.",
+            ". Disable WPS on the AP; changing the passphrase alone does not close this.",
         data = mapOf(
             "ssid" to result.ssid.orEmpty(),
             "network_key" to result.networkKey.orEmpty(),
@@ -440,9 +462,8 @@ class WpsRegistrarModule : PentestModule {
         subject = service.controlUrl,
         detail = "Across $attempts attempt(s) the AP distinguished a wrong first half from a wrong " +
             "second half by refusing at different points in the exchange. That is the WPS design " +
-            "flaw itself, and it is live here over UPnP where the radio-side PIN lockout does not " +
-            "apply: the full PIN is recoverable in about eleven thousand attempts, which this " +
-            "path serves at HTTP speed rather than radio speed. Disable WPS.",
+            "flaw itself, live here over UPnP where the radio-side lockout does not apply. " +
+            "The full PIN is recoverable in about eleven thousand attempts. Disable WPS.",
         data = mapOf("attempts" to attempts.toString(), "control_url" to service.controlUrl),
     )
 
@@ -478,19 +499,59 @@ class WpsRegistrarModule : PentestModule {
         data = data + ("host" to host),
     )
 
+    /**
+     * One SOAP call, with the reason it failed kept rather than discarded.
+     *
+     * Everything past the description fetch in this module is code that has never run against a
+     * device — the cleartext block stopped it before it started. When it finally does run, a
+     * refused connection, a timeout, a SOAP fault and a reply missing the element all have to be
+     * distinguishable, or diagnosing it costs a round trip through the operator each time.
+     */
+    private suspend fun soapCall(
+        service: UpnpWps.ServiceEndpoint,
+        action: String,
+        envelope: ByteArray,
+        element: String,
+    ): SoapResult {
+        val attempt = LanHttpClient.attempt(
+            url = service.controlUrl,
+            method = "POST",
+            body = envelope,
+            headers = soapHeaders(service, action),
+            timeoutMs = REQUEST_TIMEOUT_MS,
+        )
+        val response = (attempt as? LanHttpClient.Attempt.Answered)?.response
+            ?: return SoapResult(failure = attempt.describe())
+
+        if (UpnpWps.isSoapFault(response.body)) {
+            return SoapResult(
+                failure = "$action returned a SOAP fault (HTTP ${response.status}), which is the " +
+                    "registrar declining rather than failing",
+            )
+        }
+        val message = UpnpWps.extractMessage(response.body, element)
+            ?: return SoapResult(
+                failure = "$action answered HTTP ${response.status} with " +
+                    "${response.body.length} bytes but no $element element",
+            )
+        return SoapResult(message = message)
+    }
+
+    /** A SOAP reply, or why there was not one. */
+    private data class SoapResult(
+        val message: ByteArray? = null,
+        val failure: String? = null,
+    )
+
     private suspend fun putMessage(
         service: UpnpWps.ServiceEndpoint,
         message: ByteArray,
-    ): ByteArray? {
-        val response = LanHttpClient.probe(
-            url = service.controlUrl,
-            method = "POST",
-            body = UpnpWps.putMessageEnvelope(service.serviceType, message),
-            headers = soapHeaders(service, UpnpWps.ACTION_PUT_MESSAGE),
-            timeoutMs = REQUEST_TIMEOUT_MS,
-        ) ?: return null
-        return UpnpWps.extractMessage(response.body, "NewOutMessage")
-    }
+    ): ByteArray? = soapCall(
+        service,
+        UpnpWps.ACTION_PUT_MESSAGE,
+        UpnpWps.putMessageEnvelope(service.serviceType, message),
+        "NewOutMessage",
+    ).message
 
     private fun soapHeaders(service: UpnpWps.ServiceEndpoint, action: String) = mapOf(
         "Content-Type" to "text/xml; charset=\"utf-8\"",
@@ -501,7 +562,7 @@ class WpsRegistrarModule : PentestModule {
     private data class DescriptionSearch(
         val url: String?,
         val body: String?,
-        val attempted: List<String>,
+        val attempted: List<LanHttpClient.Attempt>,
     ) {
         val found: Boolean get() = url != null && body != null
     }
@@ -516,13 +577,16 @@ class WpsRegistrarModule : PentestModule {
         context: ModuleContext,
         host: String,
     ): DescriptionSearch {
-        val attempted = mutableListOf<String>()
+        val attempted = mutableListOf<LanHttpClient.Attempt>()
         val guesses = DESCRIPTION_CANDIDATES.map { (port, path) -> "http://$host:$port$path" }
 
         UpnpLocations.candidatesFor(context.priorFindings, host, guesses).forEach { url ->
-            attempted += url
-            val response = LanHttpClient.probe(url, timeoutMs = DESCRIPTION_TIMEOUT_MS)
-                ?: return@forEach
+            // Every outcome is recorded, not just the successes. A refused port, a timeout and a
+            // page that arrived without a service list are three different problems, and a
+            // report that collapses them into "nothing answered" cannot tell them apart.
+            val attempt = LanHttpClient.attempt(url, timeoutMs = DESCRIPTION_TIMEOUT_MS)
+            attempted += attempt
+            val response = (attempt as? LanHttpClient.Attempt.Answered)?.response ?: return@forEach
             if (response.isSuccess && response.body.contains("<serviceType>", ignoreCase = true)) {
                 return DescriptionSearch(url, response.body, attempted)
             }

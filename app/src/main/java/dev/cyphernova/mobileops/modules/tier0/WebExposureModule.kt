@@ -43,7 +43,26 @@ class WebExposureModule : PentestModule {
         hosts.forEach { host ->
             PORTS.forEach { (port, scheme) ->
                 val base = "$scheme://$host:$port"
-                val root = LanHttpClient.probe(base) ?: return@forEach
+                // A host skipped in silence is indistinguishable from a host with nothing
+                // on it. The port was open enough to be worth trying, so why it did not answer
+                // belongs in the log.
+                val rootAttempt = LanHttpClient.attempt(base)
+                val root = (rootAttempt as? LanHttpClient.Attempt.Answered)?.response
+                if (root == null) {
+                    emit(
+                        Finding(
+                            moduleId = id,
+                            observedAtEpochMs = System.currentTimeMillis(),
+                            severity = Severity.INFO,
+                            title = "No HTTP reply from $base",
+                            subject = base,
+                            detail = "Nothing usable came back, so nothing below was tested " +
+                                "against this endpoint: ${rootAttempt.describe()}.",
+                            data = mapOf("attempted" to rootAttempt.describe()),
+                        ),
+                    )
+                    return@forEach
+                }
                 reachable++
 
                 emit(
@@ -85,7 +104,10 @@ class WebExposureModule : PentestModule {
                     )
                 }
 
-                if (root.isSuccess && !HttpAnalysis.looksLikeLoginForm(root)) {
+                // Every signal the response carries, not just the absence of a password field.
+                // A page titled "401 Unauthorized" served with a 200 is the device refusing, and
+                // calling that unauthenticated access is a finding that is not there.
+                if (root.isSuccess && !HttpAnalysis.deniesAccess(root)) {
                     findings++
                     emit(
                         Finding(
@@ -94,8 +116,9 @@ class WebExposureModule : PentestModule {
                             severity = Severity.MEDIUM,
                             title = "Web root served without authentication",
                             subject = base,
-                            detail = "The root page returns ${root.status} with no login prompt or " +
-                                "form. Whatever it exposes is reachable by anyone on this network.",
+                            detail = "Root returns ${root.status} with no login form, no " +
+                                "challenge, and nothing saying it refuses." +
+                                (HttpAnalysis.pageTitle(root)?.let { " Titled '$it'." } ?: ""),
                         ),
                     )
                 }
@@ -141,11 +164,9 @@ class WebExposureModule : PentestModule {
                             severity = Severity.INFO,
                             title = "Path probing skipped on $base",
                             subject = base,
-                            detail = "Neither control request completed, so there is no way to tell " +
-                                "whether this device distinguishes a real path from an invented " +
-                                "one. Path findings are only meaningful against that baseline, so " +
-                                "none were produced. The host answered its root, so it is worth " +
-                                "trying again or looking by hand.",
+                            detail = "Neither control request completed, so there is no baseline " +
+                                "for telling a real path from an invented one. No path findings " +
+                                "were produced.",
                             data = mapOf("controls_attempted" to CONTROL_PATHS.size.toString()),
                         ),
                     )
@@ -168,9 +189,8 @@ class WebExposureModule : PentestModule {
                             detail = "A deliberately nonexistent path returned HTTP " +
                                 "${answeringControl.status} with ${answeringControl.body.length} bytes" +
                                 (HttpAnalysis.pageTitle(answeringControl)?.let { ", titled '$it'" } ?: "") +
-                                ". This device does not distinguish a real path from an invented " +
-                                "one, so path probing cannot tell you anything here and was " +
-                                "skipped. Anything genuinely exposed must be found by hand.",
+                                ". This device answers every path the same, so path probing was " +
+                                "skipped.",
                             data = mapOf(
                                 "control_status" to answeringControl.status.toString(),
                                 "control_bytes" to answeringControl.body.length.toString(),
@@ -208,8 +228,11 @@ class WebExposureModule : PentestModule {
                     // The same size as a page known not to exist, as the root, or as another
                     // probed path, means this is that page under another name.
                     if (!PathEvidence.isDistinct(response.body.length, decoys + shared)) return@forEach
-                    // A page asking for credentials is the control working, not a way past it.
-                    if (HttpAnalysis.looksLikeLoginForm(response)) return@forEach
+                    // A page that refuses — by challenge, by login form, by a denial in the
+                    // body, or by a title that says so — is the control working, not a way past
+                    // it. The title is the one that caught a router serving "401 Unauthorized"
+                    // with a 200 and being reported as an exposed setup endpoint.
+                    if (HttpAnalysis.deniesAccess(response)) return@forEach
 
                     findings++
                     emit(
@@ -251,11 +274,8 @@ class WebExposureModule : PentestModule {
                             title = "One page served for several paths on $base",
                             subject = base,
                             detail = "${sharedPaths.joinToString()} all returned bodies of the same " +
-                                "size (${shared.joinToString()} bytes), so this is one page under " +
-                                "several names rather than something each path exposes, and none " +
-                                "of them is reported as a finding. It does differ from what an " +
-                                "invented path returns, so those paths probably do exist — behind " +
-                                "a login, which is the arrangement working rather than failing.",
+                                "size (${shared.joinToString()} bytes) — one page under several " +
+                                "names, not something each path exposes. None is reported.",
                             data = mapOf(
                                 "paths" to sharedPaths.joinToString(),
                                 "bytes" to shared.joinToString(),

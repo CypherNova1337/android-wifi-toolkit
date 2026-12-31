@@ -4,6 +4,7 @@ import dev.cyphernova.mobileops.core.capability.Tier
 import dev.cyphernova.mobileops.core.discovery.Mdns
 import dev.cyphernova.mobileops.core.evidence.Finding
 import dev.cyphernova.mobileops.core.evidence.Severity
+import dev.cyphernova.mobileops.core.segment.ReachedAddress
 import dev.cyphernova.mobileops.core.module.Intrusiveness
 import dev.cyphernova.mobileops.core.module.ModuleCategory
 import dev.cyphernova.mobileops.core.module.ModuleContext
@@ -99,8 +100,7 @@ class SegmentationModule : PentestModule {
             "${position.interfaceName ?: "unknown interface"}, gateway " +
             "${position.gateway ?: "unknown"}, resolvers " +
             "${position.dnsServers.joinToString().ifBlank { "none" }}. " +
-            "Everything below is measured from here, so this is the baseline the rest of the " +
-            "findings mean something relative to.",
+            "Everything below is measured from here.",
         data = mapOf(
             "cidr" to position.cidr,
             "address" to position.localAddress,
@@ -140,10 +140,9 @@ class SegmentationModule : PentestModule {
                     severity = Severity.INFO,
                     title = "No peers reachable on ${position.cidr}",
                     subject = position.cidr,
-                    detail = "No other client on this segment answered across the first " +
-                        "$PEER_LIMIT addresses. That is consistent with client isolation being " +
-                        "enabled, though it is also consistent with an empty network — it is " +
-                        "evidence rather than proof.",
+                    detail = "No other client answered across the first $PEER_LIMIT " +
+                        "addresses. Consistent with client isolation, and equally with an " +
+                        "empty network.",
                     data = mapOf("peers_probed" to peers.size.toString(), "peers_alive" to "0"),
                 ),
             )
@@ -160,10 +159,7 @@ class SegmentationModule : PentestModule {
                 detail = "${alive.size} other host(s) on this segment answered directly: " +
                     alive.take(REPORT_LIMIT).joinToString() +
                     (if (alive.size > REPORT_LIMIT) " and ${alive.size - REPORT_LIMIT} more" else "") +
-                    ". Every device on this network can reach every other one. On a guest or " +
-                    "visitor segment that means each visitor is exposed to all the others, and " +
-                    "any device that should not have been on this segment is now reachable from " +
-                    "it.",
+                    ". Every device here can reach every other one.",
                 data = mapOf(
                     "peers_alive" to alive.size.toString(),
                     "peers" to alive.take(REPORT_LIMIT).joinToString(),
@@ -194,11 +190,9 @@ class SegmentationModule : PentestModule {
                 title = "Gateway management reachable from this segment",
                 subject = gateway,
                 detail = "The gateway answers on ${open.joinToString { "$it/${MANAGEMENT_PORTS_NAMES[it]}" }}. " +
-                    "A client segment does not need to reach its router's administration at all — " +
-                    "it needs to be routed by it. Where this segment is a guest or visitor " +
-                    "network, anyone on it can attempt the router's credentials, and a default " +
-                    "or reused administrative password there gives up the whole network " +
-                    "including the passphrases of every other SSID it serves.",
+                    "A client segment needs to be routed by its router, not to reach its " +
+                    "administration. Anyone here can attempt its credentials, and that " +
+                    "interface holds the passphrase of every SSID it serves.",
                 data = mapOf("gateway" to gateway, "open_ports" to open.joinToString()),
             ),
         )
@@ -227,10 +221,9 @@ class SegmentationModule : PentestModule {
                     severity = Severity.INFO,
                     title = "Resolver is public",
                     subject = resolver,
-                    detail = "The network handed out ${position.dnsServers.joinToString()}, which " +
-                        "is outside the private ranges. A guest segment pointed at a public " +
-                        "resolver cannot be used to enumerate the internal estate, which is the " +
-                        "correct arrangement.",
+                    detail = "The network handed out ${position.dnsServers.joinToString()}, " +
+                        "outside the private ranges — a public resolver cannot enumerate the " +
+                        "internal estate.",
                     data = mapOf("resolver" to resolver, "posture" to posture.name),
                 ),
             )
@@ -259,10 +252,9 @@ class SegmentationModule : PentestModule {
                     title = "Resolver discloses hosts on other segments",
                     subject = resolver,
                     detail = "Reverse lookups for addresses outside this segment were answered: " +
-                        disclosures.joinToString("; ") + ". The resolver on this segment knows " +
-                        "about address space this segment should have no business with, which " +
-                        "maps the internal estate for anyone who can ask — and it is a strong " +
-                        "hint that the separation is administrative rather than enforced.",
+                        disclosures.joinToString("; ") + ". The resolver knows address space " +
+                        "this segment has no business with, which maps the estate for anyone " +
+                        "who asks.",
                     data = mapOf("resolver" to resolver, "disclosures" to disclosures.joinToString("; ")),
                 ),
             )
@@ -287,11 +279,9 @@ class SegmentationModule : PentestModule {
                         title = "Directory infrastructure named by the resolver",
                         subject = domain,
                         detail = "The resolver answered service records for '$domain': " +
-                            directory.joinToString("; ") + ". These records exist so that domain " +
-                            "members can find their controllers, which means this segment is " +
-                            "being treated as one. A visitor network that can locate the domain " +
-                            "controllers can also reach them, and everything that follows from " +
-                            "that starts here.",
+                            directory.joinToString("; ") + ". These records exist so domain " +
+                            "members can find their controllers, so this segment is being " +
+                            "treated as one.",
                         data = mapOf(
                             "resolver" to resolver,
                             "domain" to domain,
@@ -340,13 +330,10 @@ class SegmentationModule : PentestModule {
                     severity = Severity.INFO,
                     title = "Cross-segment probing is not reliable from here",
                     subject = position.cidr,
-                    detail = "Control address(es) ${answeringControls.joinToString()} answered, " +
-                        "and nothing is assigned to them. Something on the path replies " +
-                        "regardless of what is asked for — a NAT that hairpins, an upstream that " +
-                        "answers for any private address, or a portal intercepting every flow. " +
-                        "Every cross-segment probe would 'succeed' against that, so no " +
-                        "reachability conclusion is drawn here. Testing this properly needs a " +
-                        "host on the other segment to compare against.",
+                    detail = "Control address(es) ${answeringControls.joinToString()} " +
+                        "answered and nothing is assigned to them. Something on the path " +
+                        "replies regardless of what is asked, so every cross-segment probe " +
+                        "would 'succeed' and no conclusion is drawn here.",
                     data = mapOf(
                         "controls_probed" to controls.size.toString(),
                         "controls_answering" to answeringControls.joinToString(),
@@ -376,46 +363,89 @@ class SegmentationModule : PentestModule {
                     severity = Severity.INFO,
                     title = "No other address plan reachable from ${position.cidr}",
                     subject = position.cidr,
-                    detail = "${candidates.size} conventional infrastructure address(es) in other " +
-                        "private ranges were probed and none answered, and the control addresses " +
-                        "confirmed a negative result is possible from here. That is what working " +
-                        "segmentation looks like from this side — though it only covers the " +
-                        "addresses convention puts equipment on, not every possible one.",
+                    detail = "${candidates.size} conventional infrastructure address(es) in " +
+                        "other private ranges answered nothing, and the controls confirm a " +
+                        "negative is possible from here. Conventional addresses only.",
                     data = mapOf("probed" to candidates.size.toString(), "reached" to "0"),
                 ),
             )
             return 0
         }
 
-        emit(
-            Finding(
-                moduleId = id,
-                observedAtEpochMs = System.currentTimeMillis(),
-                severity = Severity.CRITICAL,
-                title = "This segment routes into ${reached.size} other address plan(s)",
-                subject = position.cidr,
-                detail = "Reached from ${position.cidr}: " +
-                    reached.joinToString("; ") { (candidate, port) ->
-                        "${candidate.address}${port?.let { " on $it" } ?: " (responds to probe)"}"
-                    } +
-                    ". Control addresses in the same private ranges answered nothing, so the " +
-                    "path is not simply replying to everything — these are real. Traffic from " +
-                    "this segment is being routed into address space it has no reason to reach, " +
-                    "and nothing dropped it on the way. If this is a guest or visitor network, " +
-                    "that is the finding the engagement is about: everything downstream — " +
-                    "equipment with no authentication of its own, management interfaces, " +
-                    "directory infrastructure — was relying on this separation.\n\n" +
-                    "Worth confirming what each one actually is before writing it up. A device " +
-                    "at 192.168.100.1 is very often the cable modem behind the router rather " +
-                    "than another segment of the same estate, which is a different finding with " +
-                    "a different owner.",
-                data = mapOf(
-                    "source" to position.cidr,
-                    "reached" to reached.joinToString { it.first.address },
-                    "count" to reached.size.toString(),
+        // Counted by what each address actually is. A modem answering its own management
+        // address and a router echoing ICMP for its own interface are not the estate's
+        // segmentation failing, and folding them into one number overstates the finding.
+        val classified = reached.map { (candidate, port) ->
+            Triple(candidate.address, port, ReachedAddress.classify(candidate.address, port))
+        }
+        val routed = classified.filter { it.third == ReachedAddress.Kind.ROUTED_SERVICE }
+        val upstream = classified.filter { it.third == ReachedAddress.Kind.UPSTREAM_EQUIPMENT }
+        val echoes = classified.filter { it.third == ReachedAddress.Kind.GATEWAY_ECHO }
+
+        if (routed.isNotEmpty()) {
+            emit(
+                Finding(
+                    moduleId = id,
+                    observedAtEpochMs = System.currentTimeMillis(),
+                    severity = Severity.CRITICAL,
+                    title = "This segment routes into ${routed.size} other address plan(s)",
+                    subject = position.cidr,
+                    detail = "Reached from ${position.cidr}, with a service answering: " +
+                        routed.joinToString("; ") { (address, port, _) ->
+                            "$address on $port"
+                        } +
+                        ". Controls in the same private ranges answered nothing, so these are " +
+                        "real. Traffic is routed into address space it has no reason to reach.",
+                    data = mapOf(
+                        "source" to position.cidr,
+                        "reached" to routed.joinToString { it.first },
+                        "count" to routed.size.toString(),
+                    ),
                 ),
-            ),
-        )
+            )
+        }
+
+        if (upstream.isNotEmpty()) {
+            emit(
+                Finding(
+                    moduleId = id,
+                    observedAtEpochMs = System.currentTimeMillis(),
+                    severity = Severity.LOW,
+                    title = "The modem's management interface is reachable from this segment",
+                    subject = upstream.joinToString { it.first },
+                    detail = "${upstream.joinToString { it.first }} answered — the DOCSIS " +
+                        "cable-modem management address. Not a segmentation failure, but the " +
+                        "modem's own credentials are reachable from here.",
+                    data = mapOf(
+                        "source" to position.cidr,
+                        "reached" to upstream.joinToString { it.first },
+                        "kind" to "upstream equipment",
+                    ),
+                ),
+            )
+        }
+
+        if (echoes.isNotEmpty()) {
+            emit(
+                Finding(
+                    moduleId = id,
+                    observedAtEpochMs = System.currentTimeMillis(),
+                    severity = Severity.INFO,
+                    title = "${echoes.size} gateway address(es) answered ICMP and nothing else",
+                    subject = position.cidr,
+                    detail = "${echoes.joinToString { it.first }} answered ICMP and served " +
+                        "nothing on ${CROSS_SEGMENT_PORTS.joinToString()}. A router answers ICMP " +
+                        "for its own addresses from any interface, so this may be the gateway " +
+                        "talking about itself.",
+                    data = mapOf(
+                        "source" to position.cidr,
+                        "reached" to echoes.joinToString { it.first },
+                        "kind" to "gateway echo",
+                    ),
+                ),
+            )
+        }
+
         return reached.size
     }
 
